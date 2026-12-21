@@ -2,12 +2,11 @@ from contextlib import asynccontextmanager
 
 from threading import Lock
 
-from typing import Literal
+
+
+from app.utils.text import normalize_text
 
 import re
-
-import unicodedata
-
 
 
 import torch
@@ -16,23 +15,27 @@ from fastapi import FastAPI, HTTPException
 
 from fastapi.middleware.cors import CORSMiddleware
 
-from pydantic import BaseModel, ConfigDict, Field
-
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 
 
-
+from app.schemas.review import (
+    BatchReviewRequest,
+    BatchReviewResponse,
+    ReviewRequest,
+    ReviewResponse,
+    SentimentCounts,
+    SentimentScores,
+    TopicEvidence,
+    TopicMatch,
+    TopicSummary,
+)
 
 MODEL_NAME = "tabularisai/multilingual-sentiment-analysis"
 
 MAX_TOKENS = 512
 
 BATCH_SIZE = 8
-
-
-
-Sentiment = Literal["negative", "neutral", "positive"]
 
 
 
@@ -154,23 +157,6 @@ TOPIC_RULES = {
 
 
 
-
-def normalize_text(text: str) -> str:
-
-    text = text.replace("İ", "i").replace("I", "ı").lower()
-
-    text = text.translate(str.maketrans("ıçğöşü", "icgosu"))
-
-    text = unicodedata.normalize("NFKD", text)
-
-    text = "".join(char for char in text if not unicodedata.combining(char))
-
-    return re.sub(r"\s+", " ", text).strip()
-
-
-
-
-
 TOPIC_PATTERNS = {
 
     topic_id: [
@@ -262,129 +248,6 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 
 )
-
-
-
-
-
-class ReviewRequest(BaseModel):
-
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    text: str = Field(min_length=1, max_length=10000)
-
-
-
-
-
-class BatchReviewRequest(BaseModel):
-
-    reviews: list[ReviewRequest] = Field(min_length=1, max_length=50)
-
-
-
-
-
-class SentimentScores(BaseModel):
-
-    negative: float
-
-    neutral: float
-
-    positive: float
-
-
-
-
-
-class TopicMatch(BaseModel):
-
-    topic: str
-
-    label: str
-
-    matched_keywords: list[str]
-
-    method: Literal["keyword_rules"] = "keyword_rules"
-
-
-
-
-
-class ReviewResponse(BaseModel):
-
-    text: str
-
-    sentiment: Sentiment
-
-    confidence: float
-
-    scores: SentimentScores
-
-    model: str
-
-    topics: list[TopicMatch]
-
-
-
-
-
-class SentimentCounts(BaseModel):
-
-    negative: int
-
-    neutral: int
-
-    positive: int
-
-
-
-
-
-class TopicEvidence(BaseModel):
-
-    review_index: int
-
-    text: str
-
-    review_sentiment: Sentiment
-
-    matched_keywords: list[str]
-
-
-
-
-
-class TopicSummary(BaseModel):
-
-    topic: str
-
-    label: str
-
-    count: int
-
-    percentage: float
-
-    evidence: list[TopicEvidence]
-
-
-
-
-
-class BatchReviewResponse(BaseModel):
-
-    total: int
-
-    counts: SentimentCounts
-
-    results: list[ReviewResponse]
-
-    topic_summary: list[TopicSummary]
-
-    unmatched_topic_count: int
-
-    topic_method: Literal["keyword_rules"] = "keyword_rules"
-
 
 
 
