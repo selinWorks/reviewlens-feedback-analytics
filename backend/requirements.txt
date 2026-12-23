@@ -1,0 +1,11 @@
+# API Framework
+fastapi==0.143.1
+uvicorn[standard]==0.54.0
+
+# Data Validation & Configuration
+pydantic==2.14.1
+pydantic-settings==2.16.4
+
+# Machine Learning & NLP
+torch==2.11.0
+transformers==5.19.0

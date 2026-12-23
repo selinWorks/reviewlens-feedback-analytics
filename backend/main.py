@@ -1,553 +1,58 @@
 from contextlib import asynccontextmanager
 
-from threading import Lock
-
-
-
-from app.utils.text import normalize_text
-
-import re
-
-
-import torch
-
-from fastapi import FastAPI, HTTPException
-
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-
-
-from app.schemas.review import (
-    BatchReviewRequest,
-    BatchReviewResponse,
-    ReviewRequest,
-    ReviewResponse,
-    SentimentCounts,
-    SentimentScores,
-    TopicEvidence,
-    TopicMatch,
-    TopicSummary,
-)
-
-MODEL_NAME = "tabularisai/multilingual-sentiment-analysis"
-
-MAX_TOKENS = 512
-
-BATCH_SIZE = 8
-
-
-
-# Önceden tanımlanmış konular: eşleşmeler konuya değinildiğini gösterir.
-
-# Yorumun genel duygusu, her konu için ayrı bir duygu analizi değildir.
-
-TOPIC_RULES = {
-
-    "delivery": {
-
-        "label": "Delivery",
-
-        "keywords": [
-
-            "kargo", "teslimat", "teslimatta", "teslimatı", "teslimatın",
-            "teslim", "kurye",
-
-            "delivery", "shipping", "shipment", "courier",
-
-            "arrived", "late delivery",
-
-        ],
-
-    },
-
-    "product_quality": {
-
-        "label": "Product quality",
-
-        "keywords": [
-
-            "kalite", "kalitesi", "kalitesini", "kalitesine",
-            "kalitesinden", "kalitesinin", "kaliteleri",
-            "kaliteli", "kalitesiz",
-
-            "kırık", "kırıldı", "bozuk", "bozuldu",
-
-            "kusurlu", "dayanıklı", "dayanıksız", "hasarlı",
-
-            "quality", "broken", "defective", "damaged",
-
-            "durable", "faulty", "stopped working",
-
-        ],
-
-    },
-
-    "customer_service": {
-
-        "label": "Customer service",
-
-        "keywords": [
-
-            "müşteri hizmetleri", "müşteri hizmetlerinden", "destek ekibi",
-
-            "destek hattı", "satıcı", "iletişim",
-
-            "customer service", "customer support",
-
-            "support team", "seller",
-
-        ],
-
-    },
-
-    "price": {
-
-        "label": "Price",
-
-        "keywords": [
-
-            "fiyat", "fiyatı", "fiyatına", "fiyatlar", "fiyatının",
-
-            "pahalı", "ucuz", "ücret", "ücreti", "indirim",
-
-            "price", "pricing", "expensive", "cheap",
-
-            "cost", "discount", "value for money",
-
-        ],
-
-    },
-
-    "packaging": {
-
-        "label": "Packaging",
-
-        "keywords": [
-
-            "paket", "paketin", "paketi", "paketleme", "paketlemesi",
-
-            "ambalaj", "ambalajı", "kutu", "kutusu",
-
-            "packaging", "package", "box", "wrapped",
-
-        ],
-
-    },
-
-    "returns_refunds": {
-
-        "label": "Returns and refunds",
-
-        "keywords": [
-
-            "iade", "iadesi", "iadesini", "değişim", "geri ödeme",
-
-            "para iadesi", "refund", "refunded",
-
-            "return", "returns", "exchange", "money back",
-
-        ],
-
-    },
-
-}
-
-
-
-
-TOPIC_PATTERNS = {
-
-    topic_id: [
-
-        (
-
-            keyword,
-
-            re.compile(
-
-                r"(?<!\w)"
-
-                + re.escape(normalize_text(keyword))
-
-                + r"(?!\w)"
-
-            ),
-
-        )
-
-        for keyword in rule["keywords"]
-
-    ]
-
-    for topic_id, rule in TOPIC_RULES.items()
-
-}
-
-
-
+from app.api.routes import analysis, health
+from app.core.config import settings
+from app.services.sentiment import SentimentService
 
 
 @asynccontextmanager
-
 async def lifespan(app: FastAPI):
+    """Uygulama başlangıcında modeli ve analiz servisini hazırlar."""
 
     print("ReviewLens: duygu analizi modeli yükleniyor...")
 
+    tokenizer = AutoTokenizer.from_pretrained(settings.MODEL_NAME)
 
-
-    app.state.tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-
-    app.state.model = AutoModelForSequenceClassification.from_pretrained(
-
-        MODEL_NAME
-
+    model = AutoModelForSequenceClassification.from_pretrained(
+        settings.MODEL_NAME
     )
 
-    app.state.model.eval()
+    model.eval()
 
-    app.state.inference_lock = Lock()
-
-
+    # Merkezi yapılandırma üzerinden analiz servisini oluşturur.
+    app.state.sentiment_service = SentimentService(
+        model=model,
+        tokenizer=tokenizer,
+        model_name=settings.MODEL_NAME,
+        max_tokens=settings.MAX_TOKENS,
+        batch_size=settings.BATCH_SIZE,
+    )
 
     print("ReviewLens: model hazır!")
 
     yield
 
 
-
-
-
-app = FastAPI(title="ReviewLens API", lifespan=lifespan)
-
-
-
-app.add_middleware(
-
-    CORSMiddleware,
-
-    allow_origins=[
-
-        "http://localhost:5173",
-
-        "http://127.0.0.1:5173",
-
-        "http://localhost:5174",
-
-        "http://127.0.0.1:5174",
-
-        "http://localhost:5175",
-
-        "http://127.0.0.1:5175",
-
-    ],
-
-    allow_methods=["GET", "POST"],
-
-    allow_headers=["Content-Type"],
-
+# FastAPI uygulamasını oluşturur.
+app = FastAPI(
+    title=settings.APP_NAME,
+    lifespan=lifespan,
 )
 
 
-
-
-def detect_topics(text: str) -> list[TopicMatch]:
-
-    normalized = normalize_text(text)
-
-    matches: list[TopicMatch] = []
-
-
-
-    for topic_id, patterns in TOPIC_PATTERNS.items():
-
-        keywords = [
-
-            keyword
-
-            for keyword, pattern in patterns
-
-            if pattern.search(normalized)
-
-        ]
-
-
-
-        if keywords:
-
-            matches.append(
-
-                TopicMatch(
-
-                    topic=topic_id,
-
-                    label=TOPIC_RULES[topic_id]["label"],
-
-                    matched_keywords=keywords,
-
-                )
-
-            )
-
-
-
-    return matches
-
-
-
-
-
-def summarize_topics(results: list[ReviewResponse]) -> list[TopicSummary]:
-
-    evidence_by_topic: dict[str, list[TopicEvidence]] = {}
-
-
-
-    for index, result in enumerate(results, start=1):
-
-        for match in result.topics:
-
-            evidence_by_topic.setdefault(match.topic, []).append(
-
-                TopicEvidence(
-
-                    review_index=index,
-
-                    text=result.text,
-
-                    review_sentiment=result.sentiment,
-
-                    matched_keywords=match.matched_keywords,
-
-                )
-
-            )
-
-
-
-    summaries = [
-
-        TopicSummary(
-
-            topic=topic_id,
-
-            label=TOPIC_RULES[topic_id]["label"],
-
-            count=len(evidence),
-
-            percentage=round(len(evidence) / len(results) * 100, 1),
-
-            evidence=evidence,
-
-        )
-
-        for topic_id, evidence in evidence_by_topic.items()
-
-    ]
-
-
-
-    return sorted(summaries, key=lambda item: (-item.count, item.topic))
-
-
-
-
-
-def predict_reviews(reviews: list[ReviewRequest]) -> list[ReviewResponse]:
-
-    tokenizer = app.state.tokenizer
-
-    model = app.state.model
-
-    texts = [review.text for review in reviews]
-
-
-
-    encoded = tokenizer(
-
-        texts,
-
-        truncation=False,
-
-        padding=False,
-
-    )
-
-
-
-    too_long = [
-
-        index + 1
-
-        for index, token_ids in enumerate(encoded["input_ids"])
-
-        if len(token_ids) > MAX_TOKENS
-
-    ]
-
-
-
-    if too_long:
-
-        positions = ", ".join(str(position) for position in too_long)
-
-        raise HTTPException(
-
-            status_code=422,
-
-            detail=(
-
-                f"Şu yorumlar çok uzun: {positions}. "
-
-                "Lütfen bu yorumları kısaltın. "
-
-                "Her yorum en fazla 512 token olabilir."
-
-            ),
-
-        )
-
-
-
-    results: list[ReviewResponse] = []
-
-
-
-    with app.state.inference_lock:
-
-        for start in range(0, len(texts), BATCH_SIZE):
-
-            batch_texts = texts[start : start + BATCH_SIZE]
-
-            batch_inputs = tokenizer.pad(
-
-                {
-
-                    key: values[start : start + BATCH_SIZE]
-
-                    for key, values in encoded.items()
-
-                },
-
-                padding=True,
-
-                return_tensors="pt",
-
-            )
-
-
-
-            with torch.inference_mode():
-
-                logits = model(**batch_inputs).logits
-
-                probabilities = torch.softmax(logits, dim=-1).tolist()
-
-
-
-            for text, probability in zip(batch_texts, probabilities):
-
-                scores = {
-
-                    "negative": probability[0] + probability[1],
-
-                    "neutral": probability[2],
-
-                    "positive": probability[3] + probability[4],
-
-                }
-
-
-
-                sentiment = max(scores, key=scores.get)
-
-
-
-                results.append(
-
-                    ReviewResponse(
-
-                        text=text,
-
-                        sentiment=sentiment,
-
-                        confidence=scores[sentiment],
-
-                        scores=SentimentScores(**scores),
-
-                        model=MODEL_NAME,
-
-                        topics=detect_topics(text),
-
-                    )
-
-                )
-
-
-
-    return results
-
-
-
-
-
-@app.get("/health")
-
-def health_check():
-
-    return {"status": "ok", "message": "ReviewLens API is running"}
-
-
-
-
-
-@app.post("/analyze", response_model=ReviewResponse)
-
-def analyze_review(review: ReviewRequest):
-
-    return predict_reviews([review])[0]
-
-
-
-
-
-@app.post("/analyze-batch", response_model=BatchReviewResponse)
-
-def analyze_batch(request: BatchReviewRequest):
-
-    results = predict_reviews(request.reviews)
-
-
-
-    counts = {
-
-        "negative": 0,
-
-        "neutral": 0,
-
-        "positive": 0,
-
-    }
-
-
-
-    for result in results:
-
-        counts[result.sentiment] += 1
-
-
-
-    return BatchReviewResponse(
-
-        total=len(results),
-
-        counts=SentimentCounts(**counts),
-
-        results=results,
-
-        topic_summary=summarize_topics(results),
-
-        unmatched_topic_count=sum(not result.topics for result in results),
-
-    )
+# İzin verilen frontend adreslerini yapılandırmadan alır.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+# API router'larını ana uygulamaya kaydeder.
+app.include_router(health.router)
+app.include_router(analysis.router)
